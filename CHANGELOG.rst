@@ -6,6 +6,11 @@ Release History
 
 - Require ``event_hint`` when constructing ``RemoteProtocolError``.
   This is an API-breaking change.
+- Fix handling of protocol failures: a received frame that fails to parse
+  now moves the connection out of ``OPEN`` (to ``REMOTE_CLOSING``, or to
+  ``CLOSED`` if a local close was already in progress). Application messages
+  can no longer be sent or delivered, the failure is reported exactly once,
+  and only the close response may still be sent.
 
 1.3.2 (2025-11-20)
 ------------------

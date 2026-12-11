@@ -158,6 +158,116 @@ def test_frame_protocol_gets_fed_garbage() -> None:
     assert event.code == CloseReason.PROTOCOL_ERROR
 
 
+def test_protocol_error_closes_connection() -> None:
+    client = Connection(CLIENT)
+
+    payload = b"x" * 23
+    frame = b"\x09" + bytearray([len(payload)]) + payload
+
+    client.receive_data(frame)
+    event = next(client.events())
+    assert isinstance(event, CloseConnection)
+    assert event.code == CloseReason.PROTOCOL_ERROR
+
+    # The parse failure moves the connection out of OPEN, so that only the
+    # close response may still be sent.
+    assert client.state is ConnectionState.REMOTE_CLOSING
+    for sendable in (
+        TextMessage(data="hello", message_finished=True),
+        BytesMessage(data=b"hello", message_finished=True),
+        Ping(payload=b"ping"),
+        Pong(payload=b"pong"),
+    ):
+        with pytest.raises(LocalProtocolError):
+            client.send(sendable)
+
+    # The failure is reported exactly once, and no further inbound data is
+    # delivered to the application.
+    assert list(client.events()) == []
+    client.receive_data(b"\x81\x01x")
+    assert list(client.events()) == []
+
+    # The close response may still be sent, which completes the handshake.
+    response = client.send(event.response())
+    assert response
+    assert client.state is ConnectionState.CLOSED
+
+    with pytest.raises(LocalProtocolError):
+        client.send(TextMessage(data="hello", message_finished=True))
+
+    # Losing the underlying connection afterwards does not report the close
+    # a second time.
+    client.receive_data(None)
+    assert client.state is ConnectionState.CLOSED
+    assert list(client.events()) == []
+
+
+def test_protocol_error_after_local_close() -> None:
+    client = Connection(CLIENT)
+
+    client.send(CloseConnection(code=CloseReason.NORMAL_CLOSURE))
+    assert client.state is ConnectionState.LOCAL_CLOSING
+
+    payload = b"x" * 23
+    frame = b"\x09" + bytearray([len(payload)]) + payload
+
+    client.receive_data(frame)
+    event = next(client.events())
+    assert isinstance(event, CloseConnection)
+    assert event.code == CloseReason.PROTOCOL_ERROR
+
+    # Our close frame was already sent, so there is nothing left to do.
+    assert client.state is ConnectionState.CLOSED
+    with pytest.raises(LocalProtocolError):
+        client.send(event.response())
+
+
+def test_abnormal_closure_after_remote_close() -> None:
+    client = Connection(CLIENT)
+    server = Connection(SERVER)
+
+    client.receive_data(
+        server.send(CloseConnection(code=CloseReason.NORMAL_CLOSURE, reason="bye")),
+    )
+    event = next(client.events())
+    assert isinstance(event, CloseConnection)
+    assert client.state is ConnectionState.REMOTE_CLOSING
+
+    # If the transport goes away before we reply, the close has already been
+    # reported and must not be reported again.
+    client.receive_data(None)
+    assert client.state is ConnectionState.CLOSED
+    assert list(client.events()) == []
+
+
+def test_protocol_error_not_reported_after_transport_loss() -> None:
+    client = Connection(CLIENT)
+
+    # Unparsed data is buffered, then the transport is lost before events()
+    # is consumed: only the abnormal closure is reported.
+    client.receive_data(b"\x09\x01x")
+    client.receive_data(None)
+    assert client.state is ConnectionState.CLOSED
+
+    events = list(client.events())
+    assert [event.code for event in events if isinstance(event, CloseConnection)] == [
+        CloseReason.ABNORMAL_CLOSURE,
+    ]
+
+
+def test_protocol_error_reported_once_with_buffered_data() -> None:
+    client = Connection(CLIENT)
+
+    client.receive_data(b"\x09\x01x\x81\x00")
+    event = next(client.events())
+    assert isinstance(event, CloseConnection)
+    assert event.code is CloseReason.PROTOCOL_ERROR
+    assert client.state is ConnectionState.REMOTE_CLOSING
+
+    # The second, valid frame in the same buffer must not be delivered.
+    assert list(client.events()) == []
+
+
 def test_send_invalid_event() -> None:
     client = Connection(CLIENT)
     with pytest.raises(LocalProtocolError):

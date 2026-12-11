@@ -163,6 +163,16 @@ are in error whereas a :class:`RemoteProtocolError
 <wsproto.utilities.RemoteProtocolError>` is raised if the remote
 actions are in error.
 
+Data that cannot be parsed as a WebSocket frame is reported as a
+``CloseConnection`` event rather than an exception, since it originates
+with the remote peer. Such a failure closes the connection just like a
+remote close frame: the connection leaves ``OPEN`` (entering
+``REMOTE_CLOSING``, or ``CLOSED`` if a local close was already in
+progress), application messages can no longer be sent, and the failure
+is reported only once. As with any other ``CloseConnection`` event, you
+should still send a ``CloseConnection`` reply before tearing down the
+underlying connection.
+
 Closing
 -------
 

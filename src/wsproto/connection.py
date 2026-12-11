@@ -19,7 +19,7 @@ from .events import (
     Pong,
     TextMessage,
 )
-from .frame_protocol import CloseReason, FrameProtocol, Opcode, ParseFailed
+from .frame_protocol import CloseReason, Frame, FrameProtocol, Opcode, ParseFailed
 from .utilities import LocalProtocolError
 
 if TYPE_CHECKING:
@@ -140,7 +140,17 @@ class Connection:
             # frame was received by the endpoint (such as could occur if the
             # underlying transport connection is lost), _The WebSocket
             # Connection Close Code_ is considered to be 1006."
-            self._events.append(CloseConnection(code=CloseReason.ABNORMAL_CLOSURE))
+            #
+            # Only report the abnormal closure if the application has not
+            # already been told why the connection is closing. In
+            # particular, after a protocol error the application has already
+            # received a CloseConnection event, and the connection is in
+            # REMOTE_CLOSING (awaiting its close response) or CLOSED.
+            if self.state in (
+                ConnectionState.OPEN,
+                ConnectionState.LOCAL_CLOSING,
+            ):
+                self._events.append(CloseConnection(code=CloseReason.ABNORMAL_CLOSURE))
             self._state = ConnectionState.CLOSED
             return
 
@@ -150,7 +160,10 @@ class Connection:
             msg = "Connection already closed."
             raise LocalProtocolError(msg)
         else:
-            pass  # pragma: no cover
+            # REMOTE_CLOSING: the remote peer is closing (or its data failed
+            # to parse). Either way no further inbound data is consumed;
+            # only the close response may still be sent.
+            pass
 
     def events(self) -> Generator[Event, None, None]:
         """
@@ -168,46 +181,73 @@ class Connection:
         while self._events:
             yield self._events.popleft()
 
+        # Once the connection is closed the application has already been
+        # told why. In particular, if the transport went away before buffered
+        # data was parsed, that data must not produce a second close event.
+        if self.state is ConnectionState.CLOSED:
+            return
+
         try:
             for frame in self._proto.received_frames():
-                if frame.opcode is Opcode.PING:
-                    assert frame.frame_finished
-                    assert frame.message_finished
-                    assert isinstance(frame.payload, (bytes, bytearray))
-                    yield Ping(payload=frame.payload)
-
-                elif frame.opcode is Opcode.PONG:
-                    assert frame.frame_finished
-                    assert frame.message_finished
-                    assert isinstance(frame.payload, (bytes, bytearray))
-                    yield Pong(payload=frame.payload)
-
-                elif frame.opcode is Opcode.CLOSE:
-                    assert isinstance(frame.payload, tuple)
-                    code, reason = frame.payload
-                    if self.state is ConnectionState.LOCAL_CLOSING:
-                        self._state = ConnectionState.CLOSED
-                    else:
-                        self._state = ConnectionState.REMOTE_CLOSING
-                    yield CloseConnection(code=code, reason=reason)
-
-                elif frame.opcode is Opcode.TEXT:
-                    assert isinstance(frame.payload, str)
-                    yield TextMessage(
-                        data=frame.payload,
-                        frame_finished=frame.frame_finished,
-                        message_finished=frame.message_finished,
-                    )
-
-                elif frame.opcode is Opcode.BINARY:
-                    assert isinstance(frame.payload, (bytes, bytearray))
-                    yield BytesMessage(
-                        data=frame.payload,
-                        frame_finished=frame.frame_finished,
-                        message_finished=frame.message_finished,
-                    )
-
-                else:
-                    pass  # pragma: no cover
+                event = self._process_frame(frame)
+                if event is not None:
+                    yield event
         except ParseFailed as exc:
-            yield CloseConnection(code=exc.code, reason=str(exc))
+            yield self._handle_parse_failure(exc)
+
+    def _process_frame(self, frame: Frame) -> Event | None:
+        if frame.opcode is Opcode.PING:
+            assert frame.frame_finished
+            assert frame.message_finished
+            assert isinstance(frame.payload, (bytes, bytearray))
+            return Ping(payload=frame.payload)
+
+        if frame.opcode is Opcode.PONG:
+            assert frame.frame_finished
+            assert frame.message_finished
+            assert isinstance(frame.payload, (bytes, bytearray))
+            return Pong(payload=frame.payload)
+
+        if frame.opcode is Opcode.CLOSE:
+            assert isinstance(frame.payload, tuple)
+            code, reason = frame.payload
+            if self.state is ConnectionState.LOCAL_CLOSING:
+                self._state = ConnectionState.CLOSED
+            else:
+                self._state = ConnectionState.REMOTE_CLOSING
+            return CloseConnection(code=code, reason=reason)
+
+        if frame.opcode is Opcode.TEXT:
+            assert isinstance(frame.payload, str)
+            return TextMessage(
+                data=frame.payload,
+                frame_finished=frame.frame_finished,
+                message_finished=frame.message_finished,
+            )
+
+        if frame.opcode is Opcode.BINARY:
+            assert isinstance(frame.payload, (bytes, bytearray))
+            return BytesMessage(
+                data=frame.payload,
+                frame_finished=frame.frame_finished,
+                message_finished=frame.message_finished,
+            )
+
+        return None  # pragma: no cover
+
+    def _handle_parse_failure(self, exc: ParseFailed) -> CloseConnection:
+        # A protocol failure means the remote peer's data can no longer be
+        # trusted. The connection is no longer OPEN: application messages
+        # must not be sent or delivered. Report the failure (and the reason
+        # for closing) exactly once, and move to a state from which only the
+        # closing handshake can proceed.
+        #
+        # If we had already started our own closing handshake there is no
+        # response left to send, and the connection is done. Otherwise the
+        # RFC requires us to fail the connection by sending a close frame,
+        # so we enter REMOTE_CLOSING to allow exactly that.
+        if self.state is ConnectionState.LOCAL_CLOSING:
+            self._state = ConnectionState.CLOSED
+        else:
+            self._state = ConnectionState.REMOTE_CLOSING
+        return CloseConnection(code=exc.code, reason=str(exc))
