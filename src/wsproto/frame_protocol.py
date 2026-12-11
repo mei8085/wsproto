@@ -291,11 +291,16 @@ class Buffer:
 
 
 class MessageDecoder:
-    def __init__(self) -> None:
+    def __init__(self, max_message_size: int | None = None) -> None:
+        if max_message_size is not None and max_message_size < 0:
+            msg = "max_message_size must not be negative"
+            raise ValueError(msg)
         self.opcode: Opcode | None = None
         self.decoder: IncrementalDecoder | None = None
+        self.max_message_size = max_message_size
+        self._buffered_payload = bytearray()
 
-    def process_frame(self, frame: Frame) -> Frame:
+    def process_frame(self, frame: Frame) -> Frame | None:
         assert not frame.opcode.iscontrol()
 
         if self.opcode is None:
@@ -307,10 +312,15 @@ class MessageDecoder:
             msg = f"expected CONTINUATION, got {frame.opcode!r}"
             raise ParseFailed(msg)
 
+        finished = frame.frame_finished and frame.message_finished
+
+        if self.max_message_size is None:
+            return self._process_streaming_frame(frame, finished)
+        return self._process_buffered_frame(frame, finished)
+
+    def _process_streaming_frame(self, frame: Frame, finished: bool) -> Frame:
         if frame.opcode is Opcode.TEXT:
             self.decoder = getincrementaldecoder("utf-8")()
-
-        finished = frame.frame_finished and frame.message_finished
 
         if self.decoder is None:
             data = frame.payload
@@ -319,15 +329,55 @@ class MessageDecoder:
             try:
                 data = self.decoder.decode(frame.payload, finished)
             except UnicodeDecodeError as exc:
-                raise ParseFailed(str(exc), CloseReason.INVALID_FRAME_PAYLOAD_DATA)
+                raise ParseFailed(
+                    str(exc), CloseReason.INVALID_FRAME_PAYLOAD_DATA,
+                ) from exc
 
-        frame = Frame(self.opcode, data, frame.frame_finished, finished)
+        opcode = self.opcode
+        assert opcode is not None
+        frame = Frame(opcode, data, frame.frame_finished, finished)
 
         if finished:
             self.opcode = None
             self.decoder = None
 
         return frame
+
+    def _process_buffered_frame(self, frame: Frame, finished: bool) -> Frame | None:
+        max_message_size = self.max_message_size
+        assert max_message_size is not None
+        assert isinstance(frame.payload, (bytes, bytearray))
+
+        self._buffered_payload += frame.payload
+        if len(self._buffered_payload) > max_message_size:
+            msg = (
+                f"message of {len(self._buffered_payload)} bytes exceeds "
+                f"max_message_size of {max_message_size} bytes"
+            )
+            raise ParseFailed(msg, CloseReason.MESSAGE_TOO_BIG)
+
+        if not finished:
+            # Hold the frame back until the whole message is available, so
+            # that a later failure cannot leak part of the message.
+            return None
+
+        opcode = self.opcode
+        assert opcode is not None
+        if opcode is Opcode.TEXT:
+            try:
+                payload: bytes | str = bytes(self._buffered_payload).decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ParseFailed(
+                    str(exc), CloseReason.INVALID_FRAME_PAYLOAD_DATA,
+                ) from exc
+        else:
+            payload = bytes(self._buffered_payload)
+
+        self.opcode = None
+        self.decoder = None
+        self._buffered_payload = bytearray()
+
+        return Frame(opcode, payload, True, True)
 
 
 class FrameDecoder:
@@ -509,13 +559,18 @@ class FrameDecoder:
 
 
 class FrameProtocol:
-    def __init__(self, client: bool, extensions: list[Extension]) -> None:
+    def __init__(
+        self,
+        client: bool,
+        extensions: list[Extension],
+        max_message_size: int | None = None,
+    ) -> None:
         self.client = client
         self.extensions = [ext for ext in extensions if ext.enabled()]
 
         # Global state
         self._frame_decoder = FrameDecoder(self.client, self.extensions)
-        self._message_decoder = MessageDecoder()
+        self._message_decoder = MessageDecoder(max_message_size)
         self._parse_more = self._parse_more_gen()
 
         self._outbound_opcode: Opcode | None = None
@@ -567,12 +622,21 @@ class FrameProtocol:
         while not closed:
             frame = self._frame_decoder.process_buffer()
 
-            if frame is not None:
-                if not frame.opcode.iscontrol():
-                    frame = self._message_decoder.process_frame(frame)
-                elif frame.opcode == Opcode.CLOSE:
-                    frame = self._process_close(frame)
-                    closed = True
+            if frame is None:
+                # No complete frame is buffered yet; wait for more bytes.
+                yield None
+                continue
+
+            if not frame.opcode.iscontrol():
+                frame = self._message_decoder.process_frame(frame)
+                if frame is None:
+                    # In whole-message mode, a non-final data frame is buffered
+                    # by the MessageDecoder and produces no event yet. Control
+                    # frames are not buffered and are still yielded below.
+                    continue
+            elif frame.opcode == Opcode.CLOSE:
+                frame = self._process_close(frame)
+                closed = True
 
             yield frame
 

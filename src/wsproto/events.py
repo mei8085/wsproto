@@ -211,16 +211,25 @@ class Message(Event, Generic[T]):
        not a full WebSocket message.  You need to buffer and
        reassemble these chunks to get the full message.
 
+       When the connection is configured with a ``max_message_size``,
+       whole-message receiving mode is used instead: a message is buffered
+       internally until it is complete and only then delivered, so each
+       valid message produces exactly one event whose data is the entire
+       message and whose ``message_finished`` is always True. A message that
+       fails validation never produces an event.
+
     .. attribute:: frame_finished
 
        This has no semantic content, but is provided just in case some
        weird edge case user wants to be able to reconstruct the
-       fragmentation pattern of the original stream.
+       fragmentation pattern of the original stream. In whole-message
+       receiving mode this is always True.
 
     .. attribute:: message_finished
 
        True if this frame is the last one of this message, False if
-       more frames are expected.
+       more frames are expected. Always True in whole-message receiving
+       mode, where incomplete messages are never delivered at all.
 
     """
 

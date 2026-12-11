@@ -25,15 +25,33 @@ class WSConnection:
     Represents the local end of a WebSocket connection to a remote peer.
     """
 
-    def __init__(self, connection_type: ConnectionType) -> None:
+    def __init__(
+        self,
+        connection_type: ConnectionType,
+        max_message_size: int | None = None,
+    ) -> None:
         """
         Constructor
 
         :param wsproto.connection.ConnectionType connection_type: Controls
             whether the library behaves as a client or as a server.
+        :param int max_message_size: If given, enables whole-message
+            receiving mode. Data frames are buffered until a complete message
+            arrives, so each valid message produces a single
+            :class:`~wsproto.events.Message` event containing the whole
+            message, and a message that fails UTF-8 validation or exceeds this
+            many buffered bytes is rejected with a
+            :class:`~wsproto.events.CloseConnection` event without any of its
+            partial contents being delivered. Control frames continue to be
+            delivered while a message is being buffered. When ``None`` (the
+            default), fragmented messages are delivered frame by frame as
+            they arrive.
         """
         self.client = connection_type is ConnectionType.CLIENT
-        self.handshake = H11Handshake(connection_type)
+        self.handshake = H11Handshake(
+            connection_type,
+            max_message_size=max_message_size,
+        )
         self.connection: Connection | None = None
 
     @property

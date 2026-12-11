@@ -75,6 +75,7 @@ class Connection:
         connection_type: ConnectionType,
         extensions: list[Extension] | None = None,
         trailing_data: bytes = b"",
+        max_message_size: int | None = None,
     ) -> None:
         """
         Constructor
@@ -85,10 +86,26 @@ class Connection:
         :param list extensions: The proposed extensions.
         :param bytes trailing_data: Data that has been received, but not yet
             processed.
+        :param int max_message_size: If given, enables whole-message receiving
+            mode. Incoming data frames are buffered internally until a complete
+            message has arrived, and a :class:`~wsproto.events.Message` event
+            is only delivered once the whole message has been reassembled and,
+            for text messages, decoded as UTF-8. A message whose final frame
+            contains invalid UTF-8, or whose reassembled payload exceeds this
+            many bytes, fails with a :class:`~wsproto.events.CloseConnection`
+            event (codes 1007 or 1009 respectively) without any part of it
+            being delivered. Control frames are still delivered while a
+            message is incomplete. When ``None`` (the default), each frame is
+            delivered separately as it arrives, preserving the historical
+            fragmented receive behavior.
         """
         self.client = connection_type is ConnectionType.CLIENT
         self._events: deque[Event] = deque()
-        self._proto = FrameProtocol(self.client, extensions or [])
+        self._proto = FrameProtocol(
+            self.client,
+            extensions or [],
+            max_message_size=max_message_size,
+        )
         self._state = ConnectionState.OPEN
         self.receive_data(trailing_data)
 

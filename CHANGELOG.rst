@@ -6,6 +6,14 @@ Release History
 
 - Require ``event_hint`` when constructing ``RemoteProtocolError``.
   This is an API-breaking change.
+- Add an optional whole-message receiving mode, enabled by passing a
+  ``max_message_size`` to ``WSConnection``, ``Connection`` or
+  ``H11Handshake``. In this mode incoming data frames are buffered until a
+  complete message has arrived; text messages are only delivered once the
+  whole payload validates as UTF-8, and messages that exceed the configured
+  byte budget are rejected with a 1009 close. A failed message never leaks
+  partial text, control frames are still delivered while a message is
+  incomplete, and the default frame-by-frame receive behavior is unchanged.
 
 1.3.2 (2025-11-20)
 ------------------

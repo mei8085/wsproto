@@ -328,6 +328,188 @@ class TestMessageDecoder:
         frame = decoder.process_frame(frame)
 
 
+class TestBufferedMessageDecoder:
+    def test_single_text_frame(self) -> None:
+        text_payload = "fñör∂😎"
+        decoder = fp.MessageDecoder(max_message_size=1024)
+        frame = fp.Frame(
+            opcode=fp.Opcode.TEXT,
+            payload=text_payload.encode("utf-8"),
+            frame_finished=True,
+            message_finished=True,
+        )
+
+        frame = decoder.process_frame(frame)
+        assert frame is not None
+        assert frame.opcode is fp.Opcode.TEXT
+        assert frame.payload == text_payload
+        assert frame.frame_finished is True
+        assert frame.message_finished is True
+        assert decoder.opcode is None
+        assert decoder._buffered_payload == bytearray()
+
+    def test_single_binary_frame(self) -> None:
+        payload = b"x" * 23
+        decoder = fp.MessageDecoder(max_message_size=1024)
+        frame = fp.Frame(
+            opcode=fp.Opcode.BINARY,
+            payload=payload,
+            frame_finished=True,
+            message_finished=True,
+        )
+
+        frame = decoder.process_frame(frame)
+        assert frame is not None
+        assert frame.opcode is fp.Opcode.BINARY
+        assert frame.payload == payload
+        assert frame.frame_finished is True
+        assert frame.message_finished is True
+
+    def test_empty_message(self) -> None:
+        decoder = fp.MessageDecoder(max_message_size=0)
+        frame = fp.Frame(
+            opcode=fp.Opcode.BINARY,
+            payload=b"",
+            frame_finished=True,
+            message_finished=True,
+        )
+
+        frame = decoder.process_frame(frame)
+        assert frame is not None
+        assert frame.payload == b""
+
+    def test_fragmented_message_is_held_back_until_finished(self) -> None:
+        text_payload = "fñör∂😎" * 10
+        encoded = text_payload.encode("utf-8")
+        split = 37
+        decoder = fp.MessageDecoder(max_message_size=1024)
+
+        first = fp.Frame(
+            opcode=fp.Opcode.TEXT,
+            payload=encoded[:split],
+            frame_finished=True,
+            message_finished=False,
+        )
+        assert decoder.process_frame(first) is None
+        # Nothing has been delivered while the message is incomplete.
+        assert decoder.opcode is fp.Opcode.TEXT
+
+        second = fp.Frame(
+            opcode=fp.Opcode.CONTINUATION,
+            payload=encoded[split:],
+            frame_finished=True,
+            message_finished=True,
+        )
+        frame = decoder.process_frame(second)
+        assert frame is not None
+        assert frame.opcode is fp.Opcode.TEXT
+        assert frame.payload == text_payload
+        assert frame.frame_finished is True
+        assert frame.message_finished is True
+
+    def test_failed_message_does_not_leak_partial_text(self) -> None:
+        # Valid prefix, invalid UTF-8 in the final fragment.
+        payload = "fñör∂".encode("utf-8") + unhexlify("eda080")
+        decoder = fp.MessageDecoder(max_message_size=1024)
+
+        first = fp.Frame(
+            opcode=fp.Opcode.TEXT,
+            payload=payload[:4],
+            frame_finished=True,
+            message_finished=False,
+        )
+        assert decoder.process_frame(first) is None
+
+        second = fp.Frame(
+            opcode=fp.Opcode.CONTINUATION,
+            payload=payload[4:],
+            frame_finished=True,
+            message_finished=True,
+        )
+        with pytest.raises(fp.ParseFailed) as excinfo:
+            decoder.process_frame(second)
+        assert excinfo.value.code is fp.CloseReason.INVALID_FRAME_PAYLOAD_DATA
+
+    def test_message_too_big(self) -> None:
+        decoder = fp.MessageDecoder(max_message_size=10)
+
+        first = fp.Frame(
+            opcode=fp.Opcode.BINARY,
+            payload=b"x" * 6,
+            frame_finished=True,
+            message_finished=False,
+        )
+        assert decoder.process_frame(first) is None
+
+        second = fp.Frame(
+            opcode=fp.Opcode.CONTINUATION,
+            payload=b"y" * 5,
+            frame_finished=True,
+            message_finished=True,
+        )
+        with pytest.raises(fp.ParseFailed) as excinfo:
+            decoder.process_frame(second)
+        assert excinfo.value.code is fp.CloseReason.MESSAGE_TOO_BIG
+
+    def test_message_exactly_at_limit_is_allowed(self) -> None:
+        decoder = fp.MessageDecoder(max_message_size=10)
+        frame = fp.Frame(
+            opcode=fp.Opcode.BINARY,
+            payload=b"x" * 10,
+            frame_finished=True,
+            message_finished=True,
+        )
+
+        result = decoder.process_frame(frame)
+        assert result is not None
+        assert result.payload == b"x" * 10
+
+    def test_oversize_is_checked_before_utf8_decoding(self) -> None:
+        # A final fragment that is both oversized and invalid UTF-8 must be
+        # reported as MESSAGE_TOO_BIG, not as invalid payload data.
+        decoder = fp.MessageDecoder(max_message_size=4)
+        frame = fp.Frame(
+            opcode=fp.Opcode.TEXT,
+            payload=unhexlify("eda0806564"),
+            frame_finished=True,
+            message_finished=True,
+        )
+
+        with pytest.raises(fp.ParseFailed) as excinfo:
+            decoder.process_frame(frame)
+        assert excinfo.value.code is fp.CloseReason.MESSAGE_TOO_BIG
+
+    def test_decoder_is_reusable_after_a_message(self) -> None:
+        decoder = fp.MessageDecoder(max_message_size=1024)
+
+        for payload in (b"first", b"second"):
+            frame = fp.Frame(
+                opcode=fp.Opcode.BINARY,
+                payload=payload,
+                frame_finished=True,
+                message_finished=True,
+            )
+            result = decoder.process_frame(frame)
+            assert result is not None
+            assert result.payload == payload
+            assert decoder.opcode is None
+
+    def test_start_with_continuation_still_fails(self) -> None:
+        decoder = fp.MessageDecoder(max_message_size=1024)
+        frame = fp.Frame(
+            opcode=fp.Opcode.CONTINUATION,
+            payload=b"x",
+            frame_finished=True,
+            message_finished=True,
+        )
+        with pytest.raises(fp.ParseFailed):
+            decoder.process_frame(frame)
+
+    def test_negative_limit_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="max_message_size"):
+            fp.MessageDecoder(max_message_size=-1)
+
+
 class TestFrameDecoder:
     def _single_frame_test(
         self,
@@ -1007,6 +1189,120 @@ class TestFrameProtocolReceive:
         assert frame.opcode == fp.Opcode.PING
         assert len(frame.payload) == len(payload)
         assert frame.payload == payload
+
+
+class TestFrameProtocolBufferedReceive:
+    def _data_frame(self, opcode: fp.Opcode, payload: bytes, fin: bool) -> bytes:
+        first_byte = int(fin) << 7 | int(opcode)
+        length = len(payload)
+        if length <= fp.MAX_PAYLOAD_NORMAL:
+            header = bytes([first_byte, length])
+        elif length <= fp.MAX_PAYLOAD_TWO_BYTE:
+            header = bytes([first_byte, fp.PAYLOAD_LENGTH_TWO_BYTE]) + struct.pack(
+                "!H", length,
+            )
+        else:
+            header = bytes([first_byte, fp.PAYLOAD_LENGTH_EIGHT_BYTE]) + struct.pack(
+                "!Q", length,
+            )
+        return header + payload
+
+    def test_single_frame_message_delivered_whole(self) -> None:
+        protocol = fp.FrameProtocol(
+            client=True, extensions=[], max_message_size=1024,
+        )
+        payload = "fñör∂".encode("utf-8")
+        protocol.receive_bytes(self._data_frame(fp.Opcode.TEXT, payload, True))
+
+        frames = list(protocol.received_frames())
+        assert len(frames) == 1
+        assert frames[0].opcode is fp.Opcode.TEXT
+        assert frames[0].payload == "fñör∂"
+        assert frames[0].frame_finished is True
+        assert frames[0].message_finished is True
+
+    def test_fragmented_message_produces_one_frame(self) -> None:
+        protocol = fp.FrameProtocol(
+            client=True, extensions=[], max_message_size=1024,
+        )
+        payload = b"".join(bytes([c]) * 10 for c in range(65, 90))
+
+        protocol.receive_bytes(self._data_frame(fp.Opcode.BINARY, payload[:20], False))
+        assert list(protocol.received_frames()) == []
+
+        protocol.receive_bytes(
+            self._data_frame(fp.Opcode.CONTINUATION, payload[20:], True),
+        )
+        frames = list(protocol.received_frames())
+        assert len(frames) == 1
+        assert frames[0].opcode is fp.Opcode.BINARY
+        assert frames[0].payload == payload
+        assert frames[0].message_finished is True
+
+    def test_control_frame_arrives_while_message_is_buffered(self) -> None:
+        protocol = fp.FrameProtocol(
+            client=True, extensions=[], max_message_size=1024,
+        )
+        ping_bytes = b"\x89\x04ping"
+
+        protocol.receive_bytes(self._data_frame(fp.Opcode.TEXT, b"hello ", False))
+        protocol.receive_bytes(ping_bytes)
+        frames = list(protocol.received_frames())
+        assert len(frames) == 1
+        assert frames[0].opcode is fp.Opcode.PING
+        assert frames[0].payload == b"ping"
+
+        protocol.receive_bytes(
+            self._data_frame(fp.Opcode.CONTINUATION, b"world", True),
+        )
+        frames = list(protocol.received_frames())
+        assert len(frames) == 1
+        assert frames[0].opcode is fp.Opcode.TEXT
+        assert frames[0].payload == "hello world"
+
+    def test_invalid_final_frame_fails_without_partial_delivery(self) -> None:
+        protocol = fp.FrameProtocol(
+            client=True, extensions=[], max_message_size=1024,
+        )
+        bad = unhexlify("eda080")
+
+        protocol.receive_bytes(self._data_frame(fp.Opcode.TEXT, b"good", False))
+        assert list(protocol.received_frames()) == []
+
+        protocol.receive_bytes(self._data_frame(fp.Opcode.CONTINUATION, bad, True))
+        with pytest.raises(fp.ParseFailed) as excinfo:
+            list(protocol.received_frames())
+        assert excinfo.value.code is fp.CloseReason.INVALID_FRAME_PAYLOAD_DATA
+
+    def test_oversized_message_is_rejected_with_close_1009(self) -> None:
+        protocol = fp.FrameProtocol(client=True, extensions=[], max_message_size=10)
+
+        protocol.receive_bytes(self._data_frame(fp.Opcode.BINARY, b"x" * 6, False))
+        protocol.receive_bytes(
+            self._data_frame(fp.Opcode.CONTINUATION, b"y" * 5, True),
+        )
+        with pytest.raises(fp.ParseFailed) as excinfo:
+            list(protocol.received_frames())
+        assert excinfo.value.code is fp.CloseReason.MESSAGE_TOO_BIG
+
+    def test_control_frame_delivered_while_under_limit(self) -> None:
+        protocol = fp.FrameProtocol(client=True, extensions=[], max_message_size=10)
+
+        # A 6-byte fragment is still within the budget, so the incomplete
+        # message is buffered and the control frame interleaved with it is
+        # delivered immediately.
+        protocol.receive_bytes(self._data_frame(fp.Opcode.BINARY, b"x" * 6, False))
+        protocol.receive_bytes(b"\x8a\x04pong")
+        frames = list(protocol.received_frames())
+        assert len(frames) == 1
+        assert frames[0].opcode is fp.Opcode.PONG
+
+        protocol.receive_bytes(
+            self._data_frame(fp.Opcode.CONTINUATION, b"y" * 5, True),
+        )
+        with pytest.raises(fp.ParseFailed) as excinfo:
+            list(protocol.received_frames())
+        assert excinfo.value.code is fp.CloseReason.MESSAGE_TOO_BIG
 
 
 class TestFrameProtocolSend:

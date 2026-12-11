@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import pytest
 
+from wsproto import WSConnection
 from wsproto.connection import CLIENT, SERVER, Connection, ConnectionState
 from wsproto.events import (
+    AcceptConnection,
     BytesMessage,
     CloseConnection,
     Ping,
@@ -11,7 +13,7 @@ from wsproto.events import (
     Request,
     TextMessage,
 )
-from wsproto.frame_protocol import CloseReason
+from wsproto.frame_protocol import CloseReason, Opcode
 from wsproto.utilities import LocalProtocolError
 
 
@@ -169,3 +171,163 @@ def test_receive_data_when_closed() -> None:
     client._state = ConnectionState.CLOSED
     with pytest.raises(LocalProtocolError):
         client.receive_data(b"something")
+
+
+@pytest.mark.parametrize("client_sends", [True, False])
+def test_whole_message_text_delivered_once(client_sends: bool) -> None:
+    if client_sends:
+        sender = Connection(CLIENT)
+        receiver = Connection(SERVER, max_message_size=1024)
+    else:
+        sender = Connection(SERVER)
+        receiver = Connection(CLIENT, max_message_size=1024)
+
+    data = "ƒñö®∂😎" * 4
+    receiver.receive_data(sender.send(TextMessage(data=data, message_finished=False)))
+    receiver.receive_data(sender.send(TextMessage(data=data, message_finished=True)))
+
+    events = list(receiver.events())
+    assert len(events) == 1
+    event = events[0]
+    assert isinstance(event, TextMessage)
+    assert event.data == data + data
+    assert event.frame_finished is True
+    assert event.message_finished is True
+
+
+def test_whole_message_binary_delivered_once() -> None:
+    client = Connection(CLIENT)
+    server = Connection(SERVER, max_message_size=1024)
+
+    server.receive_data(client.send(BytesMessage(data=b"abc", message_finished=False)))
+    assert list(server.events()) == []
+    server.receive_data(client.send(BytesMessage(data=b"def", message_finished=True)))
+
+    events = list(server.events())
+    assert len(events) == 1
+    assert isinstance(events[0], BytesMessage)
+    assert events[0].data == b"abcdef"
+    assert events[0].message_finished is True
+
+
+def test_whole_message_bad_utf8_closes_without_leaking() -> None:
+    server = Connection(SERVER, max_message_size=1024)
+
+    first = TextMessage(data="hello ", message_finished=False)
+    # A final frame carrying invalid UTF-8. TextMessage would reject it on
+    # send, so hand-craft a masked wire frame for the final fragment.
+    bad_payload = b"\xed\xa0\x80"
+    masking_key = b"key!"
+    masked = bytes(b ^ masking_key[i % 4] for i, b in enumerate(bad_payload))
+    final_bytes = (
+        bytes([int(Opcode.CONTINUATION) | 0x80, 0x80 | len(bad_payload)])
+        + masking_key
+        + masked
+    )
+
+    server.receive_data(Connection(CLIENT).send(first))
+    assert list(server.events()) == []
+    server.receive_data(final_bytes)
+
+    events = list(server.events())
+    assert len(events) == 1
+    assert isinstance(events[0], CloseConnection)
+    assert events[0].code is CloseReason.INVALID_FRAME_PAYLOAD_DATA
+
+
+def test_whole_message_too_big_closes_1009() -> None:
+    client = Connection(CLIENT)
+    server = Connection(SERVER, max_message_size=8)
+
+    server.receive_data(client.send(BytesMessage(data=b"x" * 5, message_finished=False)))
+    assert list(server.events()) == []
+    server.receive_data(client.send(BytesMessage(data=b"y" * 5, message_finished=True)))
+
+    events = list(server.events())
+    assert len(events) == 1
+    assert isinstance(events[0], CloseConnection)
+    assert events[0].code is CloseReason.MESSAGE_TOO_BIG
+
+
+def test_whole_message_control_frame_arrives_early() -> None:
+    client = Connection(CLIENT)
+    server = Connection(SERVER, max_message_size=1024)
+
+    server.receive_data(client.send(BytesMessage(data=b"part1", message_finished=False)))
+    server.receive_data(client.send(Ping(payload=b"knock")))
+
+    events = list(server.events())
+    assert len(events) == 1
+    assert isinstance(events[0], Ping)
+    assert events[0].payload == b"knock"
+
+    server.receive_data(client.send(BytesMessage(data=b"part2", message_finished=True)))
+    events = list(server.events())
+    assert len(events) == 1
+    assert isinstance(events[0], BytesMessage)
+    assert events[0].data == b"part1part2"
+
+
+def test_default_mode_keeps_fragmented_delivery() -> None:
+    client = Connection(CLIENT)
+    server = Connection(SERVER)
+
+    server.receive_data(client.send(TextMessage(data="a", message_finished=False)))
+    server.receive_data(client.send(TextMessage(data="b", message_finished=True)))
+
+    events = list(server.events())
+    assert len(events) == 2
+    assert all(isinstance(event, TextMessage) for event in events)
+    assert events[0].data == "a"
+    assert events[0].message_finished is False
+    assert events[1].data == "b"
+    assert events[1].message_finished is True
+
+
+def test_negative_max_message_size() -> None:
+    with pytest.raises(ValueError, match="max_message_size"):
+        Connection(CLIENT, max_message_size=-1)
+
+
+def _establish_ws_connections(
+    server_limit: int | None = None,
+) -> tuple[WSConnection, WSConnection]:
+    client = WSConnection(CLIENT)
+    server = WSConnection(SERVER, max_message_size=server_limit)
+
+    server.receive_data(client.send(Request(host="localhost", target="/")))
+    request = next(server.events())
+    assert isinstance(request, Request)
+    client.receive_data(server.send(AcceptConnection()))
+    assert isinstance(next(client.events()), AcceptConnection)
+    return client, server
+
+
+def test_wsconnection_whole_message_plumbing() -> None:
+    client, server = _establish_ws_connections(server_limit=1024)
+
+    server.receive_data(
+        client.send(TextMessage(data="frag-1", message_finished=False)),
+    )
+    assert list(server.events()) == []
+    server.receive_data(
+        client.send(TextMessage(data="frag-2", message_finished=True)),
+    )
+
+    events = list(server.events())
+    assert len(events) == 1
+    assert isinstance(events[0], TextMessage)
+    assert events[0].data == "frag-1frag-2"
+    assert events[0].message_finished is True
+
+
+def test_wsconnection_whole_message_too_big_plumbing() -> None:
+    client, server = _establish_ws_connections(server_limit=4)
+
+    server.receive_data(
+        client.send(BytesMessage(data=b"xxxxx", message_finished=True)),
+    )
+    events = list(server.events())
+    assert len(events) == 1
+    assert isinstance(events[0], CloseConnection)
+    assert events[0].code is CloseReason.MESSAGE_TOO_BIG

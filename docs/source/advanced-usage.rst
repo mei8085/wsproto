@@ -49,6 +49,48 @@ TCP:
    to buffer messages in memory, the buffer should be bounded so that it can not
    grow indefinitely.
 
+Whole-message receiving
+-----------------------
+
+By default, wsproto delivers incoming data one frame at a time, emitting a
+:class:`~wsproto.events.TextMessage` or :class:`~wsproto.events.BytesMessage`
+for every frame of a fragmented message. With a fragmented text message this
+means the earlier fragments are handed to your application before the final
+fragment arrives; if that final fragment contains invalid UTF-8, the whole
+message fails even though part of its text has already been delivered.
+
+Passing ``max_message_size`` when constructing a
+:class:`~wsproto.WSConnection`, :class:`~wsproto.connection.Connection` or
+:class:`~wsproto.handshake.H11Handshake` instead selects whole-message
+receiving mode:
+
+.. code-block:: python
+
+    from wsproto import ConnectionType, WSConnection
+
+    ws = WSConnection(ConnectionType.SERVER, max_message_size=10 * 1024 * 1024)
+
+In this mode wsproto buffers the frames of each data message internally and
+only emits a single message event once the complete message has been
+reassembled. For text messages the entire payload is decoded as UTF-8 before
+delivery, so a message whose final fragment is invalid produces a
+:class:`~wsproto.events.CloseConnection` event with status code 1007
+(``INVALID_FRAME_PAYLOAD_DATA``) and none of its text is ever delivered. A
+message whose reassembled payload is larger than ``max_message_size`` bytes
+produces a :class:`~wsproto.events.CloseConnection` event with status code
+1009 (``MESSAGE_TOO_BIG``), so the buffered data is always bounded by the
+limit you configured. The limit is measured on the reassembled message
+payload after any extensions have processed it.
+
+Control frames are not data messages. A :class:`~wsproto.events.Ping`,
+:class:`~wsproto.events.Pong` or :class:`~wsproto.events.CloseConnection`
+interleaved with the fragments of a data message is still delivered
+immediately, even while that message is being buffered.
+
+When ``max_message_size`` is not given (the default), wsproto keeps its
+historical behavior and emits one event per received frame, with
+``message_finished`` set to ``False`` on all but the final frame.
+
 Post handshake connection
 -------------------------
 
